@@ -53,10 +53,10 @@ function UvTTYFrontendMain
   AttemptItr=0
   while ((AttemptItr < 5))
   do
-    read WAITPID < "$XDG_RUNTIME_DIR/uvtty/$UvTTYName/uvttysuspend"
     if [[ -e "$XDG_RUNTIME_DIR/uvtty/$UvTTYName/uvttysuspend" ]]
     then
       AttemptItr=0
+      read WAITPID < "$XDG_RUNTIME_DIR/uvtty/$UvTTYName/uvttysuspend"
       tail --follow=name "$XDG_RUNTIME_DIR/uvtty/$UvTTYName/uvttysuspend" --pid $WAITPID &> /dev/null
       rm "$XDG_RUNTIME_DIR/uvtty/$UvTTYName/uvttysuspend" &> /dev/null
     fi
