@@ -19,6 +19,7 @@
 use strict;
 use warnings;
 use Env;
+use Time::HiRes qw(clock_gettime);
 use Net::DBus;
 use Net::DBus::Reactor;
 
@@ -52,13 +53,19 @@ sub GetSessionTTYs
   return @SessionTTYs;
 }
 
-#Get the list of vtty-frontend@{THE_SEAT}@vtty*.service
-#Takes the seat as the argument, returns an array, they should be numbers
-sub GetSeatVttyBackends
+#Restarts the service of the activate vTTY session
+#Returns false if a vTTY session is not active
+sub RestartSeatActiveVtty
 {
   my $SeatName=$_[0];
+  my $SeatPath=$_[1];
 
-  my @VttyBackends=();
+  my $SeatPropertiesObject=$SeatManager{Login1Service}->get_object($SeatPath, "org.freedesktop.DBus.Properties");
+  my $SeatActiveSession=$SeatPropertiesObject->Get("org.freedesktop.login1.Seat", "ActiveSession");
+  my $SeatActiveSessionName=$SeatActiveSession->[0];
+  my $SeatActiveSessionPath=$SeatActiveSession->[1];
+  my $SessionPropertiesObject=$SeatManager{Login1Service}->get_object($SeatActiveSessionPath, "org.freedesktop.DBus.Properties");
+  my $SessionLeaderPID=$SessionPropertiesObject->Get("org.freedesktop.login1.Session", "Leader");
 
   my @Units=@{$SeatManager{Systemd1ManagerCallObject}->ListUnits()};
   foreach my $Unit ( @Units )
@@ -76,15 +83,16 @@ sub GetSeatVttyBackends
 
     if ($UnitName =~ /^vtty-frontend\@${SeatName}\@vtty/ && $UnitName =~ /\.service$/)
     {
-      #Parse the instance number
-      $UnitName = $UnitName =~ s/^vtty-frontend\@${SeatName}\@vtty//r;
-      $UnitName = $UnitName =~ s/\.service$//r;
-
-      push(@VttyBackends, $UnitName);
+      if (GetUnitMainPID($UnitName) == $SessionLeaderPID)
+      {
+        my $UnitCallObject=$SeatManager{Systemd1Service}->get_object($UnitObjectPath, "org.freedesktop.systemd1.Unit");
+        $UnitCallObject->Restart("replace");
+        return 1;
+      }
     }
   }
 
-  return @VttyBackends;
+  return 0;
 }
 
 #Check from 1 - NAutoVTs for PTYs with no sessions in logind, return the first one to have no logged in session on the seat
@@ -97,7 +105,6 @@ sub GetSeatFreeVttyInstance
   my $SelectedSession=-1;
 
   my @SessionTTYs=GetSessionTTYs();
-  my @VttyBackends=GetSeatVttyBackends($SeatName);
 
   for (my $SessionIterator = 1; $SessionIterator <= $SeatManager{MaxSessionCount}; $SessionIterator++)
   {
@@ -274,22 +281,114 @@ sub StartOrSwitchToVttyFrontend
   }
 }
 
+sub CreateSeat
+{
+  my $CreateSeatName = $_[0];
+  my $CreateSeatPath = $_[1];
+
+  my %NewSeat = ( SeatName                         => $CreateSeatName,
+                  SeatPath                         => $CreateSeatPath,
+                  FirstSecureAttentionKeyTimestamp => 0,
+                  SecureAttentionKeyPresses        => 0,
+                );
+
+  push(@{$SeatManager{SeatsArray}}, \%NewSeat);
+}
+
+sub RemoveSeat
+{
+  my $RemoveSeatName = $_[0];
+  my $RemoveSeatPath = $_[1];
+
+  my $SeatCount = scalar(@{$SeatManager{SeatsArray}});
+  for (my $SeatNumber = 0; $SeatNumber < $SeatCount; $SeatNumber++)
+  {
+    if ((@{$SeatManager{SeatsArray}}[$SeatNumber]->{SeatName} eq $RemoveSeatName) && (@{$SeatManager{SeatsArray}}[$SeatNumber]->{SeatPath} eq $RemoveSeatPath))
+    {
+      delete(@{$SeatManager{SeatsArray}}[$SeatNumber]);
+      last;
+    }
+  }
+}
+
+#If a SecureAttentionKey event happens, increase the counter, and start the timer loop
 sub HandleSecureAttentionKey
 {
   my $SecureAttentionKeySeatName=$_[0];
   my $SecureAttentionKeySeatPath=$_[1];
 
-  my $SecureAttentionKeySeatPropertiesObject=$SeatManager{Login1Service}->get_object($SecureAttentionKeySeatPath, "org.freedesktop.DBus.Properties");
-  my $SecureAttentionKeySeatCanGraphical=$SecureAttentionKeySeatPropertiesObject->Get("org.freedesktop.login1.Seat", "CanGraphical");
-
-  if ($SecureAttentionKeySeatName eq "seat-vtty" || ($SecureAttentionKeySeatCanGraphical == 0))
+  foreach my $Seat ( @{$SeatManager{SeatsArray}} )
   {
-    return;
+    if (($Seat->{SeatName} eq $SecureAttentionKeySeatName) && ($Seat->{SeatPath} eq $SecureAttentionKeySeatPath))
+    {
+      if ($Seat->{FirstSecureAttentionKeyTimestamp} == 0)
+      {
+        $Seat->{FirstSecureAttentionKeyTimestamp} = clock_gettime();
+      }
+      $Seat->{SecureAttentionKeyPresses}++;
+
+      $SeatManager{DbusReactor}->toggle_timeout($SeatManager{DbusReactorTimeout}, 1);
+      last;
+    }
+  }
+}
+
+#A singular press of the SecureAttentionKey eventually results in the typical activation of the vTTY if the user presses it once within the threshold
+#If they press it the required number of times within the threshold, the current vTTY, if it is active is restarted.
+#This only polls when there are presses that are waiting for the required number of presses for restarts within the threshold, then it stops polling
+sub SecureAttentionKeyTimeout
+{
+  #This gets set to 0, if a single seat is pending a press within the threshold
+  my $DoStopTimeout=1;
+  my $CurrentTime=clock_gettime();
+
+  foreach my $Seat (@{$SeatManager{SeatsArray}})
+  {
+    my $SeatPropertiesObject=$SeatManager{Login1Service}->get_object($Seat->{SeatPath}, "org.freedesktop.DBus.Properties");
+    my $SeatCanGraphical=$SeatPropertiesObject->Get("org.freedesktop.login1.Seat", "CanGraphical");
+
+    my $TimeOffset=$CurrentTime - $Seat->{FirstSecureAttentionKeyTimestamp};
+
+    if ($Seat->{SeatName} eq "seat-vtty" || ($SeatCanGraphical == 0))
+    {
+      return;
+    }
+
+    #Skip if there are no SecureAttentionKey presses on this seat
+    if ($Seat->{SecureAttentionKeyPresses} == 0)
+    {
+      next;
+    }
+
+    if ($TimeOffset > $SeatManager{SecureAttentionKeyTimeoutThresholdSeconds})
+    {
+      StartOrSwitchToVttyFrontend($Seat->{SeatName}, $Seat->{SeatPath});
+      $Seat->{SecureAttentionKeyPresses}=0;
+      $Seat->{FirstSecureAttentionKeyTimestamp}=0;
+    } else {
+      #If, within the threshold, the SecureAttentionKey sequence is pressed the required number of times for a restart, restart the service
+      if ($Seat->{SecureAttentionKeyPresses} >= $SeatManager{SecureAttentionKeyPressesForRestart}) {
+
+        #If no vTTY session is active, fall back to activating the session
+        if (RestartSeatActiveVtty($Seat->{SeatName}, $Seat->{SeatPath}) == 0)
+        {
+          StartOrSwitchToVttyFrontend($Seat->{SeatName}, $Seat->{SeatPath});
+        }
+
+        $Seat->{SecureAttentionKeyPresses}=0;
+        $Seat->{FirstSecureAttentionKeyTimestamp}=0;
+      } else {
+        #This seat is still within the threshold, waiting for a possible next press to request the restart
+        $DoStopTimeout=0;
+      }
+    }
   }
 
-  StartOrSwitchToVttyFrontend($SecureAttentionKeySeatName, $SecureAttentionKeySeatPath);
-
-  return;
+  #No seats have a pending SecureAttentionKey press waiting for another one, cancel the loop
+  if ($DoStopTimeout == 1)
+  {
+    $SeatManager{DbusReactor}->toggle_timeout($SeatManager{DbusReactorTimeout}, 0);
+  }
 }
 
 sub HandleSessionNew
@@ -371,6 +470,8 @@ sub HandleSeatNew
     return;
   }
 
+  CreateSeat($SeatNewSeatName,$SeatNewSeatPath);
+
   #Start the first vtty frontend for the new seat
   eval{$SeatManager{Systemd1ManagerCallObject}->StartUnit("vtty-frontend\@${SeatNewSeatName}\@vtty1.service", "replace")};
 
@@ -387,6 +488,8 @@ sub HandleSeatRemoved
   {
     return;
   }
+
+  RemoveSeat($SeatRemovedSeatName,$SeatRemovedSeatPath);
 
   #Only stop the frontend, and NOT the backend when a seat is removed.
   #
@@ -439,6 +542,9 @@ sub main
   }
 
   my $SystemBus=Net::DBus->system();
+  my $DbusReactor=Net::DBus::Reactor->main();
+
+  my $DbusReactorTimeout = $DbusReactor->add_timeout(100, Net::DBus::Callback->new(method => sub { SecureAttentionKeyTimeout() }));
 
   my $Login1Service=$SystemBus->get_service("org.freedesktop.login1");
   my $Login1ManagerCallObject=$Login1Service->get_object("/org/freedesktop/login1", "org.freedesktop.login1.Manager");
@@ -450,6 +556,8 @@ sub main
   #Get the number of sessions that logind is configured for
   my $MaxSessionCount=$Login1ManagerPropertiesObject->Get("org.freedesktop.login1.Manager", "NAutoVTs");
 
+  my @SeatsArray = ();
+
   %SeatManager = (
                     Login1Service => $Login1Service,
                     Login1ManagerCallObject => $Login1ManagerCallObject,
@@ -459,6 +567,14 @@ sub main
                     Systemd1ManagerCallObject => $Systemd1ManagerCallObject,
 
                     MaxSessionCount => $MaxSessionCount,
+
+                    SecureAttentionKeyPressesForRestart => 2,
+                    SecureAttentionKeyTimeoutThresholdSeconds => .75,
+
+                    DbusReactor => $DbusReactor,
+                    DbusReactorTimeout => $DbusReactorTimeout,
+
+                    SeatsArray => \@SeatsArray,
                  );
 
   #Start vtty-frontend@.service on all running seats.
@@ -478,6 +594,8 @@ sub main
       next;
     }
 
+    CreateSeat($SeatName,$SeatPath);
+
     eval{$SeatManager{Systemd1ManagerCallObject}->StartUnit("vtty-frontend\@${SeatName}\@vtty1.service", "replace")};
   }
 
@@ -490,7 +608,7 @@ sub main
   $SeatManager{Login1ManagerCallObject}->connect_to_signal("SeatNew", \&HandleSeatNewSafe);
   $SeatManager{Login1ManagerCallObject}->connect_to_signal("SeatRemoved", \&HandleSeatRemovedSafe);
 
-  my $DbusReactor=Net::DBus::Reactor->main();
+  $SeatManager{DbusReactor}->toggle_timeout($SeatManager{DbusReactorTimeout}, 0);
   $DbusReactor->run();
   exit 0;
 }
