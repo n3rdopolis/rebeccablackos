@@ -93,6 +93,7 @@ sub RestartSeatActiveVtty
       if (GetUnitMainPID($UnitName) eq $SessionLeaderPID)
       {
         my $UnitCallObject = $SeatManager{Systemd1Service}->get_object($UnitObjectPath, "org.freedesktop.systemd1.Unit");
+        eval{$UnitCallObject->ResetFailed()};
         eval{$UnitCallObject->Restart("replace")};
         return 1;
       }
