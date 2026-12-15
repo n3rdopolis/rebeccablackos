@@ -29,18 +29,6 @@ function IsSessionActive
   fi
 }
 
-function ResetTTYMode
-{
-    python3 -c "from array import array; \
-from fcntl import ioctl; \
-buf = array('h', [0]); \
-buf[0] = 0; \
-fd = open('/dev/$1', 'wb'); \
-ioctl(fd, 0x4B3A, 0); \
-ioctl(fd, 0x05602, buf); \
-fd.close()" &>/dev/null
-}
-
 function vTTYFrontendMain
 {
   #Test if there is a graphics card, if not revert to text mode TTY
@@ -76,18 +64,6 @@ function vTTYFrontendMain
     exit 1
   fi
 
-
-  #if vttydisable is specified on the boot command line, fall back to legacy gettys
-  if [[ -e /dev/tty0 ]]
-  then
-    read -r -n 16385 -d $'\r' KernelCommandLine </proc/cmdline
-    if [[ $vTTYName =~ tty* && $KernelCommandLine =~ ([[:space:]]|^)"vttydisable"([[:space:]]|$) ]]
-    then
-      echo "vttydisable specified on the command line. Falling back to default getty"
-      exit 1
-    fi
-  fi
-
   #Use bash builtin sleep if availible
   if [[ -f /usr/lib/bash/sleep ]]
   then
@@ -95,25 +71,6 @@ function vTTYFrontendMain
     SLEEPCMD="sleep"
   else
     SLEEPCMD="/bin/sleep"
-  fi
-
-  #Only handle special vTTY inhibit cases if there are traditional TTYs on the seat
-  SeatCanTTY=$(loginctl show-seat $XDG_SEAT -p CanTTY --value)
-  if [[ $SeatCanTTY == yes ]]
-  then
-    #The autovt for tty1 starts automatically, and tty1 doesn't work with autovt
-    #Only start once the actual TTY is active, as otherwise it can conflict with a display server
-    read -r -t 4 -n5 ActiveTTY < /sys/class/tty/tty0/active
-    if [[ $ActiveTTY != "$vTTYName" ]]
-    then
-      while [[ $ActiveTTY != "$vTTYName" ]]
-      do
-        read -r -t 4 -n5 ActiveTTY < /sys/class/tty/tty0/active
-        $SLEEPCMD 1
-      done
-    fi
-
-    ResetTTYMode "$vTTYName"
   fi
 
   #Get the keyboard layout from /etc/vconsole.conf

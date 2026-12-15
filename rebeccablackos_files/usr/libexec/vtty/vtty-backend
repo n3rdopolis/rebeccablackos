@@ -25,9 +25,6 @@ function vTTYBackendMain
 
   VTTYUSER=vtty
 
-  #Only handle special vTTY inhibit cases if there are traditional TTYs on the seat
-  SeatCanTTY=$(loginctl show-seat $XDG_SEAT -p CanTTY --value)
-
   #Use bash builtin sleep if availible
   if [[ -f /usr/lib/bash/sleep ]]
   then
@@ -85,17 +82,12 @@ function vTTYBackendMain
     done
   fi
 
-  if [[ $SeatCanTTY == yes ]]
-  then
-    systemctl stop "getty@$vTTYName".service
-  else
-    #Create the environment file that is used by the frontend service to correctly configure the PAM environment early enough
-    echo "XDG_SEAT=$vTTYFrontendSeat" > "/run/vtty/$vTTYName/frontend_env"
+  #Create the environment file that is used by the frontend service to correctly configure the PAM environment early enough
+  echo "XDG_SEAT=$vTTYFrontendSeat" > "/run/vtty/$vTTYName/frontend_env"
 
-    #Create the file for vtty-launch to be able to read the seat the frontend is running on.
-    #While it could read frontend_env, it's less parsing
-    echo "$vTTYFrontendSeat" > "/run/vtty/$vTTYName/frontend_seat"
-  fi
+  #Create the file for vtty-launch to be able to read the seat the frontend is running on.
+  #While it could read frontend_env, it's less parsing
+  echo "$vTTYFrontendSeat" > "/run/vtty/$vTTYName/frontend_seat"
 
   PlymouthQuitRequested=0
   systemd-notify --ready &> /dev/null
