@@ -2,6 +2,8 @@
 Description=Session proxy runner for vTTY for instance %i
 Before=vtty-frontend@.service
 
+ConditionPathExists=!/dev/tty0
+
 [Service]
 Restart=on-failure
 RestartSec=0

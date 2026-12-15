@@ -9,6 +9,7 @@ StartLimitBurst=3
 
 BindsTo=vtty-backend@.service
 
+ConditionPathExists=!/dev/tty0
 ConditionPathExists=!/run/vtty/%i/vttylaunchinhibit
 
 #Same as default getty service
